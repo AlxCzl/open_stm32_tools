@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-stm32-tools"
+version = "0.1.0"
+description = "Open STM32 programming and trusted-package creation tools"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography>=41",
+    "intelhex>=2.3",
+    "pyocd>=0.36",
+]
+
+[project.scripts]
+open-stm32programmer = "open_stm32_tools.programmer:main"
+obk-gen = "open_stm32_tools.obk:main"
+stirot-sign = "open_stm32_tools.signing:main"
+
+[tool.setuptools.packages.find]
+include = ["open_stm32_tools*"]
