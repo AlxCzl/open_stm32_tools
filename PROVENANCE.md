@@ -32,6 +32,12 @@ that copies or adapts copyrightable OpenOCD implementation code must preserve
 the applicable OpenOCD license and must not be submitted as Apache-2.0-only
 code.
 
+The USB DFU transport follows the public USB DFU class protocol and ST
+application note AN3156. STM32H573 data-provisioning command framing follows
+the public STM32 system-memory bootloader documentation in AN2606. Its OBK
+staging layout, command completion, and re-enumeration behavior were confirmed
+from an STM32H573 USB interoperability capture and target testing.
+
 ### OBK generation and image signing
 
 The trusted-package functionality was implemented by analyzing configuration

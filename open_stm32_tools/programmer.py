@@ -14,6 +14,7 @@ import time
 import struct
 import base64
 import argparse
+import re
 from collections import namedtuple
 from pathlib import Path
 
@@ -238,6 +239,27 @@ OB_FIELDS_CI = {k.upper(): k for k in OB_FIELDS}
 RSSLIB_PFUNC_BASE = 0x0BF9FB68
 SRAM3_BASE = 0x20050000
 RSSLIB_SUCCESS = 0xEAEAEAEA
+
+USB_DFU_VID = 0x0483
+USB_DFU_PID = 0xDF11
+USB_SUPPORTED_DEVICE_ID = 0x484
+USB_UNSUPPORTED_CONFIRMATION = "I UNDERSTAND THIS TARGET IS UNSUPPORTED"
+USB_SDP_ARGS = SRAM3_BASE + 0x4004
+USB_SDP_PAYLOAD = USB_SDP_ARGS + 0x14
+USB_SDP_END = SRAM3_BASE + 0x10000
+
+DFU_DNLOAD = 1
+DFU_GETSTATUS = 3
+DFU_CLRSTATUS = 4
+DFU_GETSTATE = 5
+DFU_ABORT = 6
+
+DFU_STATE_IDLE = 2
+DFU_STATE_DNLOAD_SYNC = 3
+DFU_STATE_DNLOAD_BUSY = 4
+DFU_STATE_DNLOAD_IDLE = 5
+DFU_STATE_UPLOAD_IDLE = 9
+DFU_STATE_ERROR = 10
 
 DHCSR = 0xE000EDF0
 DCRSR = 0xE000EDF4
@@ -601,6 +623,321 @@ class STLinkConnection:
 
     def assert_reset(self, state):
         self._probe.assert_reset(state)
+
+
+# ── USB DFU connection ────────────────────────────────────────────────
+
+class USBDFUConnection:
+    """USB DFU transport for the STM32 system-memory bootloader.
+
+    The STM32 bootloader uses standard DFU control requests. Block zero carries
+    bootloader commands; blocks two and above carry memory data relative to the
+    address selected by command 0x21.
+    """
+
+    def __init__(self, device_index=None, verbose=False, transfer_size=2048,
+                 allow_unsupported_target=False):
+        self._device_index = device_index
+        self._verbose = verbose
+        self._transfer_size = transfer_size
+        self._device = None
+        self._usb_util = None
+        self._interface = None
+        self._detached_kernel_driver = False
+        self._device_path = None
+        self._allow_unsupported_target = allow_unsupported_target
+        self._target_checked = False
+
+    def connect(self):
+        """Open the selected H562/H563/H573 DFU device.
+
+        The first connection stores the physical USB port path. Reconnection
+        after provisioning uses that path because the USB device address
+        changes after reset.
+        """
+        try:
+            import usb.core
+            import usb.util
+        except ImportError as e:
+            raise RuntimeError("USB support requires pyusb (pip install pyusb)") from e
+
+        devices = list(usb.core.find(find_all=True, idVendor=USB_DFU_VID,
+                                     idProduct=USB_DFU_PID) or [])
+        devices.sort(key=lambda dev: (getattr(dev, 'bus', 0) or 0,
+                                      getattr(dev, 'address', 0) or 0))
+        if self._device_path is not None:
+            devices = [dev for dev in devices if self._physical_path(dev) == self._device_path]
+            if len(devices) != 1:
+                raise RuntimeError(
+                    f"STM32 DFU device did not reappear at USB path {self._device_path}")
+            device_index = 0
+        elif self._device_index is None:
+            if len(devices) != 1:
+                raise RuntimeError(
+                    f"Expected one USB DFU device, found {len(devices)}; "
+                    "select one with --usb-index")
+            device_index = 0
+        else:
+            device_index = self._device_index
+        if device_index < 0 or device_index >= len(devices):
+            raise RuntimeError(
+                f"USB DFU device index {device_index} not found "
+                f"({len(devices)} device(s) detected)")
+
+        self._device = devices[device_index]
+        if self._device_path is None:
+            self._device_path = self._physical_path(self._device)
+            if self._device_path is None:
+                self._device = None
+                raise RuntimeError("USB backend does not expose a stable physical port path")
+        self._usb_util = usb.util
+        try:
+            try:
+                config = self._device.get_active_configuration()
+            except usb.core.USBError:
+                self._device.set_configuration()
+                config = self._device.get_active_configuration()
+
+            interfaces = [intf for intf in config
+                          if intf.bInterfaceClass == 0xFE and intf.bInterfaceSubClass == 1
+                          and intf.bInterfaceProtocol == 2]
+            if not interfaces:
+                raise RuntimeError("Device has no DFU-mode interface")
+            try:
+                device_identity = usb.util.get_string(self._device, 0x14) or ''
+            except usb.core.USBError as e:
+                raise RuntimeError("Could not read STM32 DFU device identity") from e
+            match = re.search(r'@Device ID/0x([0-9A-Fa-f]+)', device_identity)
+            if not match:
+                raise RuntimeError(f"Invalid STM32 DFU device identity: {device_identity!r}")
+            device_id = int(match.group(1), 16)
+            if not self._target_checked and device_id != USB_SUPPORTED_DEVICE_ID:
+                self._confirm_unsupported_target(device_id, device_identity)
+            self._target_checked = True
+            intf = next((item for item in interfaces if item.bAlternateSetting == 0), interfaces[0])
+            self._interface = intf.bInterfaceNumber
+
+            try:
+                kernel_active = self._device.is_kernel_driver_active(self._interface)
+            except NotImplementedError:
+                kernel_active = False
+            if kernel_active:
+                self._device.detach_kernel_driver(self._interface)
+                self._detached_kernel_driver = True
+            usb.util.claim_interface(self._device, self._interface)
+            self._device.set_interface_altsetting(interface=self._interface,
+                                                  alternate_setting=intf.bAlternateSetting)
+            if not self._read_transfer_size(interfaces):
+                raise RuntimeError("DFU functional descriptor has no valid transfer size")
+            self._recover_idle()
+        except Exception:
+            self.disconnect()
+            raise
+        self._log(f"USB DFU device {device_index}, transfer size {self._transfer_size}")
+
+    @staticmethod
+    def _physical_path(device):
+        ports = getattr(device, 'port_numbers', None)
+        bus = getattr(device, 'bus', None)
+        if bus is None or not ports:
+            return None
+        return bus, tuple(ports)
+
+    def _confirm_unsupported_target(self, device_id, identity):
+        border = "!" * 78
+        warning = (
+            f"\n{border}\n"
+            "!!! UNSUPPORTED TARGET - IRREVERSIBLE PROVISIONING MAY DAMAGE THE DEVICE !!!\n"
+            f"Detected STM32 device ID: 0x{device_id:03X}\n"
+            f"USB identity: {identity}\n"
+            "USB SDP is supported only for STM32H573-family device ID 0x484.\n"
+            "The memory layout, ROM commands, reset behavior, and error handling may differ.\n"
+            f"{border}\n"
+        )
+        print(warning, file=sys.stderr)
+        if self._allow_unsupported_target:
+            print("Continuing because --allow-unsupported-target was specified.",
+                  file=sys.stderr)
+            return
+        if not sys.stdin.isatty():
+            raise RuntimeError(
+                "Unsupported target confirmation requires an interactive terminal or "
+                "--allow-unsupported-target")
+        answer = input(f"Type '{USB_UNSUPPORTED_CONFIRMATION}' to continue: ")
+        if answer != USB_UNSUPPORTED_CONFIRMATION:
+            raise RuntimeError("Unsupported target provisioning cancelled")
+
+    def disconnect(self):
+        if not self._device:
+            return
+        if self._usb_util is not None and self._interface is not None:
+            try:
+                self._usb_util.release_interface(self._device, self._interface)
+            except Exception:
+                pass
+        if self._detached_kernel_driver and self._interface is not None:
+            try:
+                self._device.attach_kernel_driver(self._interface)
+            except Exception:
+                pass
+        if self._usb_util is not None:
+            try:
+                self._usb_util.dispose_resources(self._device)
+            except Exception:
+                pass
+        self._device = None
+        self._interface = None
+        self._detached_kernel_driver = False
+
+    def __enter__(self):
+        self.connect()
+        return self
+
+    def __exit__(self, *args):
+        self.disconnect()
+
+    def _log(self, msg):
+        if self._verbose:
+            print(f"  [{msg}]")
+
+    def _read_transfer_size(self, interfaces):
+        """Read wTransferSize from the DFU functional descriptor.
+
+        On the H573 the descriptor follows the last alternate interface, not
+        necessarily alternate setting zero used for memory transfers.
+        """
+        for intf in interfaces:
+            descriptors = bytes(getattr(intf, 'extra_descriptors', b''))
+            offset = 0
+            while offset + 2 <= len(descriptors):
+                length = descriptors[offset]
+                if length < 2 or offset + length > len(descriptors):
+                    break
+                if descriptors[offset + 1] == 0x21 and length >= 7:
+                    size = struct.unpack_from('<H', descriptors, offset + 5)[0]
+                    if 2 <= size <= 4096:
+                        self._transfer_size = size
+                        return True
+                    return False
+                offset += length
+        return False
+
+    def _control_out(self, request, value, data=b''):
+        if self._device is None or self._interface is None:
+            raise RuntimeError("USB DFU device is not connected")
+        written = self._device.ctrl_transfer(0x21, request, value, self._interface,
+                                             data, timeout=30000)
+        if written != len(data):
+            raise RuntimeError(f"Short USB DFU transfer: wrote {written} of {len(data)} bytes")
+
+    def _get_status(self):
+        if self._device is None or self._interface is None:
+            raise RuntimeError("USB DFU device is not connected")
+        data = bytes(self._device.ctrl_transfer(0xA1, DFU_GETSTATUS, 0,
+                                                self._interface, 6, timeout=30000))
+        if len(data) != 6:
+            raise RuntimeError(f"Invalid USB DFU status length: {len(data)}")
+        status = data[0]
+        poll_ms = data[1] | (data[2] << 8) | (data[3] << 16)
+        return status, poll_ms, data[4]
+
+    def _get_state(self):
+        if self._device is None or self._interface is None:
+            raise RuntimeError("USB DFU device is not connected")
+        data = bytes(self._device.ctrl_transfer(0xA1, DFU_GETSTATE, 0,
+                                                self._interface, 1, timeout=30000))
+        if len(data) != 1:
+            raise RuntimeError(f"Invalid USB DFU state length: {len(data)}")
+        return data[0]
+
+    def _recover_idle(self):
+        """Return an existing DFU session to dfuIDLE without executing work.
+
+        GETSTATUS can execute a pending download command, so recovery first
+        uses GETSTATE and aborts incomplete upload or download sessions.
+        """
+        state = self._get_state()
+        if state == DFU_STATE_ERROR:
+            self._control_out(DFU_CLRSTATUS, 0)
+        elif state in (DFU_STATE_DNLOAD_IDLE, DFU_STATE_UPLOAD_IDLE):
+            self._control_out(DFU_ABORT, 0)
+        elif state == DFU_STATE_DNLOAD_SYNC:
+            self._control_out(DFU_ABORT, 0)
+        elif state != DFU_STATE_IDLE:
+            raise RuntimeError(f"USB DFU device is busy in state {state}")
+
+        state = self._get_state()
+        if state != DFU_STATE_IDLE:
+            raise RuntimeError(f"Could not recover USB DFU idle state (state {state})")
+
+    def _finish_download(self):
+        """Poll a DFU download command until it reaches dfuDNLOAD-IDLE."""
+        deadline = time.monotonic() + 30.0
+        while True:
+            status, poll_ms, state = self._get_status()
+            self._log(f"DFU status={status:#04x}, state={state}, poll={poll_ms} ms")
+            if status or state == DFU_STATE_ERROR:
+                raise RuntimeError(f"USB DFU command failed: status={status:#04x}, state={state}")
+            if state == DFU_STATE_DNLOAD_IDLE:
+                return
+            if state not in (DFU_STATE_DNLOAD_SYNC, DFU_STATE_DNLOAD_BUSY):
+                raise RuntimeError(f"Unexpected USB DFU state {state}")
+            if time.monotonic() > deadline:
+                raise TimeoutError("USB DFU command timeout (30s)")
+            if poll_ms:
+                time.sleep(poll_ms / 1000)
+
+    def _download(self, block, data):
+        self._control_out(DFU_DNLOAD, block, data)
+        self._finish_download()
+
+    def set_address(self, address):
+        """Set the STM32 DFU address pointer with block-zero command 0x21."""
+        self._download(0, b'\x21' + struct.pack('<I', address))
+
+    def write_memory(self, address, data):
+        """Write bytes to target RAM using the current DFU transfer size.
+
+        Data starts at block two. A one-byte final block is padded because the
+        STM32 bootloader requires RAM writes of at least two bytes.
+        """
+        self.set_address(address)
+        for block, offset in enumerate(range(0, len(data), self._transfer_size), start=2):
+            chunk = data[offset:offset + self._transfer_size]
+            if len(chunk) == 1:
+                chunk += b'\x00'
+            self._download(block, chunk)
+
+    def provision(self, args_address):
+        """Run H573 data provisioning and reset back into the bootloader.
+
+        Command 0x83 receives the address of the RSSLIB argument structure.
+        After it completes, command 0x81 resets the device. A successful reset
+        disconnects USB; the connection is then reopened on the same port.
+        """
+        self._download(0, b'\x83' + struct.pack('<I', args_address))
+
+        # CubeProgrammer resets the H573 after each OBK using special command 0x81.
+        self._control_out(DFU_DNLOAD, 0, b'\x81\x04\x00\x00\x00')
+        time.sleep(0.02)
+        try:
+            self._get_status()
+        except OSError:
+            pass
+        else:
+            raise RuntimeError("USB SDP reset command did not disconnect the target")
+
+        self.disconnect()
+        deadline = time.monotonic() + 10.0
+        last_error = None
+        while time.monotonic() < deadline:
+            try:
+                self.connect()
+                return
+            except Exception as e:
+                last_error = e
+                time.sleep(0.1)
+        raise TimeoutError(f"USB SDP target did not re-enumerate: {last_error}")
 
 
 # ── DebugMailbox (ADAC protocol layer) ────────────────────────────────
@@ -1345,6 +1682,7 @@ def ob_write(session, fields):
 
 
 def _crc32_stm(words):
+    """Calculate the word-oriented STM32 CRC used by RSSLIB provisioning."""
     crc = 0xFFFFFFFF
     poly = 0x04C11DB7
     for w in words:
@@ -1358,6 +1696,7 @@ def _crc32_stm(words):
 
 
 def sdp_provision(session, obk_path):
+    """Provision one OBK through SWD by calling RSSLIB on the target CPU."""
     data = Path(obk_path).read_bytes()
     if len(data) < 12:
         raise ValueError("OBK file too small")
@@ -1417,6 +1756,56 @@ def sdp_provision(session, obk_path):
         raise RuntimeError("SDP failed: RAM not in SRAM3, OBK addr misaligned, or data too large")
     else:
         raise RuntimeError(f"SDP failed: unexpected return {result:#010x}")
+
+
+def sdp_provision_usb(connection, obk_path):
+    """Provision one OBK through the STM32H573 system bootloader.
+
+    An OBK contains a 12-byte header followed by its payload::
+
+        destination, payload_size, encryption_flag, payload
+
+    The bootloader expects the payload at 0x20054018 and this five-word RSSLIB
+    argument structure at 0x20054004::
+
+        payload_pointer, destination, size, encryption_magic, crc
+
+    The CRC covers the payload followed by destination, size, and encryption
+    magic. USB command 0x83 receives the argument-structure address.
+    """
+    data = Path(obk_path).read_bytes()
+    if len(data) < 12:
+        raise ValueError("OBK file too small")
+
+    p_destination, size, do_enc_flag = struct.unpack_from('<III', data, 0)
+    if len(data) < 12 + size:
+        raise ValueError(f"OBK file truncated: expected {size} payload bytes, got {len(data) - 12}")
+    if len(data) != 12 + size:
+        raise ValueError(f"OBK file has {len(data) - 12 - size} unexpected trailing bytes")
+    if p_destination % 4:
+        raise ValueError(f"OBK destination must be 32-bit aligned, got {p_destination:#010x}")
+    if size % 4:
+        raise ValueError(f"OBK payload size must be 32-bit aligned, got {size}")
+    if size > USB_SDP_END - USB_SDP_PAYLOAD:
+        raise ValueError(f"OBK payload is too large for USB staging RAM ({size} bytes)")
+    if do_enc_flag not in (0, 1):
+        raise ValueError(f"OBK encryption flag must be 0 or 1, got {do_enc_flag}")
+
+    payload = data[12:12 + size]
+    do_encryption = 0xF5F5A0AA if do_enc_flag == 1 else 0xCACA0AA0
+    crc_buf = payload + struct.pack('<III', p_destination, size, do_encryption)
+    crc_words = [struct.unpack_from('<I', crc_buf, offset)[0]
+                 for offset in range(0, len(crc_buf), 4)]
+    crc = _crc32_stm(crc_words)
+    args = struct.pack('<IIIII', USB_SDP_PAYLOAD, p_destination, size,
+                       do_encryption, crc)
+
+    connection._log(f"Staging {size} payload bytes at {USB_SDP_PAYLOAD:#010x}")
+    connection.write_memory(USB_SDP_PAYLOAD, payload)
+    connection.write_memory(USB_SDP_ARGS, args)
+    connection._log("Executing STM32H573 data provisioning command 0x83")
+    connection.provision(USB_SDP_ARGS)
+    print(f"SDP: {Path(obk_path).name} provisioned successfully over USB")
 
 
 # ── CLI ────────────────────────────────────────────────────────────────
@@ -1530,8 +1919,15 @@ def cmd_erase(args):
 
 
 def cmd_sdp(args):
-    with _make_conn(args, no_reset=True) as conn:
-        sdp_provision(conn, args.obk_file)
+    if args.usb:
+        if not Path(args.obk_file).is_file():
+            raise ValueError(f"OBK file not found: {args.obk_file}")
+        with USBDFUConnection(device_index=args.usb_index, verbose=args.verbose,
+                              allow_unsupported_target=args.allow_unsupported_target) as conn:
+            sdp_provision_usb(conn, args.obk_file)
+    else:
+        with _make_conn(args, no_reset=True) as conn:
+            sdp_provision(conn, args.obk_file)
 
 
 def cmd_flash(args):
@@ -1564,6 +1960,7 @@ examples:
   %(prog)s flash firmware.hex
   %(prog)s erase
   %(prog)s sdp DA_Config.obk
+  %(prog)s sdp --usb DA_Config.obk
   %(prog)s reset
 """,
     )
@@ -1609,6 +2006,11 @@ examples:
     # ── sdp ──
     sdp = sub.add_parser('sdp', help='Secure Data Provisioning (OBKey)')
     sdp.add_argument('obk_file', help='.obk file path')
+    sdp.add_argument('--usb', action='store_true', help='Provision through the USB DFU bootloader')
+    sdp.add_argument('--usb-index', type=int,
+                     help='Zero-based USB DFU device index (required if multiple are connected)')
+    sdp.add_argument('--allow-unsupported-target', action='store_true',
+                     help='Bypass interactive confirmation for a non-0x484 USB target')
 
     # ── reset ──
     sub.add_parser('reset', help='Hardware reset')
@@ -1628,7 +2030,7 @@ examples:
             cmd_sdp(args)
         elif args.command == 'reset':
             cmd_reset(args)
-    except (TimeoutError, RuntimeError, ValueError) as e:
+    except (OSError, TimeoutError, RuntimeError, ValueError) as e:
         sys.exit(f"Error: {e}")
 
 

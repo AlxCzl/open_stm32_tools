@@ -344,6 +344,7 @@ dependencies = [
     { name = "cryptography" },
     { name = "intelhex" },
     { name = "pyocd" },
+    { name = "pyusb" },
 ]
 
 [package.metadata]
@@ -351,6 +352,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=41" },
     { name = "intelhex", specifier = ">=2.3" },
     { name = "pyocd", specifier = ">=0.36" },
+    { name = "pyusb", specifier = ">=1.2" },
 ]
 
 [[package]]
